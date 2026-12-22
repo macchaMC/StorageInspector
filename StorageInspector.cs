@@ -39,6 +39,7 @@ namespace StorageInspector
         public ThemeColor Theme = ThemeColor.Cyan;
         public string LastRoot = "";
         public int MinLargeFileMB = 100;
+        public List<string> RecentPaths = new List<string>();
     }
     public class CleanTargetItem
     {
@@ -332,6 +333,7 @@ namespace StorageInspector
                     if (k == "Theme" && int.TryParse(v, out iv) && iv >= 0 && iv <= 3) cfg.Theme = (ThemeColor)iv;
                     else if (k == "LastRoot") cfg.LastRoot = v;
                     else if (k == "MinLargeFileMB" && int.TryParse(v, out iv) && iv >= 10) cfg.MinLargeFileMB = iv;
+                    else if (k == "History" && !string.IsNullOrEmpty(v)) cfg.RecentPaths = v.Split('|').Where(x => !string.IsNullOrEmpty(x)).Distinct(StringComparer.OrdinalIgnoreCase).Take(5).ToList();
                 }
             }
             catch { }
@@ -342,11 +344,13 @@ namespace StorageInspector
         {
             try
             {
+                string hist = string.Join("|", (cfg.RecentPaths ?? new List<string>()).Where(x => !string.IsNullOrEmpty(x)).Distinct(StringComparer.OrdinalIgnoreCase).Take(5));
                 File.WriteAllLines(CfgPath, new[]
                 {
                     "Theme=" + (int)cfg.Theme,
                     "LastRoot=" + (cfg.LastRoot ?? ""),
-                    "MinLargeFileMB=" + cfg.MinLargeFileMB
+                    "MinLargeFileMB=" + cfg.MinLargeFileMB,
+                    "History=" + hist
                 }, Encoding.UTF8);
             }
             catch { }
@@ -389,6 +393,25 @@ namespace StorageInspector
         static readonly HashSet<string> ProtectedDbExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".sqlite", ".sqlite3", ".db", ".mdf", ".ldf", ".accdb", ".pst" };
         static readonly string DownloadsDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
         static readonly string LocalAppDir = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+
+        private static bool IsLikelyInstallerExe(string path, string fileName)
+        {
+            string low = fileName.ToLowerInvariant();
+            if (low.Contains("setup") || low.Contains("install") || low.Contains("redist") || low.Contains("update") || low.Contains("bootstrap")) return true;
+            try
+            {
+                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    int len = (int)Math.Min(65536, fs.Length);
+                    byte[] buf = new byte[len];
+                    int read = fs.Read(buf, 0, len);
+                    string head = Encoding.ASCII.GetString(buf, 0, read);
+                    if (head.Contains("Inno Setup") || head.Contains("Nullsoft") || head.Contains("NSIS") || head.Contains("InstallShield") || head.Contains("WiX Toolset")) return true;
+                }
+            }
+            catch { }
+            return false;
+        }
 
         static bool IsCloudOnly(uint attr) { return ((attr & 0x1000) != 0) || ((attr & 0x0400) != 0) || ((attr & 0x00040000) != 0) || ((attr & 0x00400000) != 0); }
         static DateTime ToDateTime(System.Runtime.InteropServices.ComTypes.FILETIME ft) { long h = (((long)ft.dwHighDateTime) << 32) | (uint)ft.dwLowDateTime; return h > 0 ? DateTime.FromFileTime(h) : DateTime.MinValue; }
@@ -444,6 +467,7 @@ namespace StorageInspector
                         if (size >= 65536) { string hlId = NtfsHardLinkHelper.GetNtfsFileIdentity(childPath); if (hlId != null && !seenHardLinks.Add(hlId)) isDupHardLink = true; }
                         if (!isDupHardLink) totalBytes += size;
                         totalFiles++;
+                        if ((totalFiles & 511) == 0 && swProg.ElapsedMilliseconds >= 80) { swProg.Restart(); if (onProgress != null) onProgress(dir, totalBytes, totalFiles); }
 
                         string ext = Path.GetExtension(name);
                         string extLow = ext.ToLowerInvariant();
@@ -461,7 +485,14 @@ namespace StorageInspector
                         {
                             double ageDays = lw > DateTime.MinValue ? (DateTime.Now - lw).TotalDays : 0;
                             if (size >= 1024 * 1024 && TempJunkExts.Contains(ext)) { cacheBytes += size; cleanList.Add(new CleanTargetItem { Category = "一時・ログ (" + ext + ")", Name = name, FullPath = childPath, SizeBytes = size, FileCount = 1, IsDirectory = false, Checked = (ageDays >= 3) }); }
-                            else if (size >= 15L * 1024 * 1024 && InstallerExts.Contains(ext)) { bool oldDl = childPath.StartsWith(DownloadsDir, StringComparison.OrdinalIgnoreCase) && ageDays >= 30; cleanList.Add(new CleanTargetItem { Category = oldDl ? "放置インストーラー (30日超)" : "インストーラー (" + ext + ")", Name = name, FullPath = childPath, SizeBytes = size, FileCount = 1, IsDirectory = false, Checked = oldDl }); }
+                            else if (size >= 15L * 1024 * 1024 && InstallerExts.Contains(ext))
+                            {
+                                string parentDir = Path.GetDirectoryName(childPath) ?? "";
+                                bool isDirectInDownloads = parentDir.Equals(DownloadsDir.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase);
+                                if (extLow == ".exe" && (!isDirectInDownloads || !IsLikelyInstallerExe(childPath, name))) continue;
+                                bool oldDl = isDirectInDownloads && ageDays >= 30;
+                                cleanList.Add(new CleanTargetItem { Category = oldDl ? "放置インストーラー (30日超)" : "インストーラー (" + ext + ")", Name = name, FullPath = childPath, SizeBytes = size, FileCount = 1, IsDirectory = false, Checked = oldDl });
+                            }
                         }
                     } while (Native.FindNextFile(hFind, out fd));
                 }
@@ -499,20 +530,20 @@ namespace StorageInspector
                     }
                 }
             }
-            var dupList = FindDuplicatesFast(sizeBuckets, ct);
+            if (onProgress != null) onProgress("重複候補のSHA256ハッシュを照合中...", totalBytes, totalFiles); var dupList = FindDuplicatesFast(sizeBuckets, ct, p => { if (onProgress != null) onProgress(p, totalBytes, totalFiles); });
             cleanList.Sort((a, b) => { int c = b.SizeBytes.CompareTo(a.SizeBytes); return c != 0 ? c : Native.StrCmpLogicalW(a.Name, b.Name); });
             largeList.Sort((a, b) => { int c = b.SizeBytes.CompareTo(a.SizeBytes); return c != 0 ? c : Native.StrCmpLogicalW(a.Name, b.Name); });
             sw.Stop();
-            return new ScanResult { RootPath = cleanRoot, TotalBytes = totalBytes, TotalFiles = totalFiles, TotalDirs = totalDirs, CacheBytes = cacheBytes, MediaBytes = mediaBytes, ArchiveBytes = archiveBytes, ElapsedSec = Math.Round(sw.Elapsed.TotalSeconds, 2), RootNode = rootNode, CleanItems = cleanList.Take(800).ToList(), LargeFiles = largeList.Take(500).ToList(), Duplicates = dupList };
+            return new ScanResult { RootPath = cleanRoot, TotalBytes = totalBytes, TotalFiles = totalFiles, TotalDirs = totalDirs, CacheBytes = cacheBytes, MediaBytes = mediaBytes, ArchiveBytes = archiveBytes, ElapsedSec = Math.Round(sw.Elapsed.TotalSeconds, 2), RootNode = rootNode, CleanItems = cleanList, LargeFiles = largeList, Duplicates = dupList };
         }
 
-        private static List<DuplicateItem> FindDuplicatesFast(Dictionary<long, List<FileRecord>> sizeBuckets, CancellationToken ct)
+        private static List<DuplicateItem> FindDuplicatesFast(Dictionary<long, List<FileRecord>> sizeBuckets, CancellationToken ct, Action<string> onStatus = null)
         {
             var result = new List<DuplicateItem>();
             int groupId = 1;
             foreach (var kv in sizeBuckets.Where(kv => kv.Value.Count >= 2).OrderByDescending(kv => kv.Key).Take(400))
             {
-                if (ct.IsCancellationRequested || result.Count >= 600) break;
+                if (ct.IsCancellationRequested || result.Count >= 600) break; if (onStatus != null && (groupId & 3) == 0) onStatus(string.Format("重複ファイル照合中 (グループ #{0} / 検出 {1}件)...", groupId, result.Count));
                 var partialBag = new ConcurrentBag<KeyValuePair<string, FileRecord>>();
                 Parallel.ForEach(kv.Value, new ParallelOptions { MaxDegreeOfParallelism = 6 }, f =>
                 {
@@ -720,22 +751,19 @@ namespace StorageInspector
         private bool _active = false;
         private int _phase = 0;
         private double _percent = 0.0;
-        private string _statusText = "";
-        private Font _fontPct;
         private System.Windows.Forms.Timer _timer;
 
         public AccentProgressBar()
         {
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-            Height = 22;
-            _fontPct = new Font("Yu Gothic UI", 8.0f, FontStyle.Bold);
-            _timer = new System.Windows.Forms.Timer { Interval = 30 };
-            _timer.Tick += (s, e) => { _phase = (_phase + 16) % Math.Max(1, Width + 180); Invalidate(); };
+            Height = 12;
+            _timer = new System.Windows.Forms.Timer { Interval = 25 };
+            _timer.Tick += (s, e) => { _phase = (_phase + 18) % Math.Max(1, Width + 220); Invalidate(); };
         }
 
         public void SetRunning(bool running) { _active = running; if (running) { _percent = 0.0; _timer.Start(); } else _timer.Stop(); Invalidate(); }
-        public void SetProgress(double pct, string label) { _percent = Math.Max(0.0, Math.Min(100.0, pct)); _statusText = label ?? ""; Invalidate(); }
-        protected override void Dispose(bool disposing) { if (disposing) { if (_timer != null) { _timer.Stop(); _timer.Dispose(); } if (_fontPct != null) _fontPct.Dispose(); } base.Dispose(disposing); }
+        public void SetProgress(double pct) { _percent = Math.Max(0.0, Math.Min(100.0, pct)); Invalidate(); }
+        protected override void Dispose(bool disposing) { if (disposing && _timer != null) { _timer.Stop(); _timer.Dispose(); } base.Dispose(disposing); }
 
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -743,8 +771,8 @@ namespace StorageInspector
             g.Clear(Color.FromArgb(22, 24, 28));
             if (_active)
             {
-                int barW = Math.Max(120, Width / 3);
-                var rect = new Rectangle(_phase - barW, 0, barW, 4);
+                int barW = Math.Max(140, Width / 3);
+                var rect = new Rectangle(_phase - barW, 0, barW, 3);
                 using (var br = new LinearGradientBrush(rect, Color.FromArgb(22, 24, 28), EdgeColor, 0f))
                 {
                     var cb = new ColorBlend(3) { Colors = new[] { Color.FromArgb(22, 24, 28), AccentColor, EdgeColor }, Positions = new[] { 0f, 0.6f, 1f } };
@@ -752,23 +780,16 @@ namespace StorageInspector
                     g.FillRectangle(br, rect);
                 }
             }
-            var trackRect = new Rectangle(14, 6, Math.Max(40, Width - 28), 13);
-            using (var trPath = AccentButton.CreateRoundRect(trackRect, 4))
-            using (var trBr = new SolidBrush(Color.FromArgb(32, 35, 42))) g.FillPath(trBr, trPath);
+            var trackRect = new Rectangle(14, 5, Math.Max(40, Width - 28), 5);
+            using (var trPath = AccentButton.CreateRoundRect(trackRect, 2))
+            using (var trBr = new SolidBrush(Color.FromArgb(34, 37, 44))) g.FillPath(trBr, trPath);
             if (_percent > 0.05)
             {
-                int fillW = Math.Max(8, (int)(trackRect.Width * (_percent / 100.0)));
+                int fillW = Math.Max(6, (int)(trackRect.Width * (_percent / 100.0)));
                 var fillRect = new Rectangle(trackRect.X, trackRect.Y, fillW, trackRect.Height);
-                using (var fPath = AccentButton.CreateRoundRect(fillRect, 4))
+                using (var fPath = AccentButton.CreateRoundRect(fillRect, 2))
                 using (var fBr = new LinearGradientBrush(fillRect, AccentColor, EdgeColor, 0f)) g.FillPath(fBr, fPath);
             }
-            string disp = _active ? string.Format("{0:F1}%  {1}", _percent, _statusText) : (_percent >= 99.9 ? "100.0%  解析完了" : "待機中 (0.0%)");
-            int splitX = _percent > 0.05 ? trackRect.X + Math.Max(8, (int)(trackRect.Width * (_percent / 100.0))) : trackRect.X;
-            g.SetClip(new Rectangle(trackRect.X, trackRect.Y, Math.Max(0, splitX - trackRect.X), trackRect.Height));
-            TextRenderer.DrawText(g, disp, _fontPct, trackRect, Color.FromArgb(16, 18, 22), TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
-            g.SetClip(new Rectangle(splitX, trackRect.Y, Math.Max(0, trackRect.Right - splitX), trackRect.Height));
-            TextRenderer.DrawText(g, disp, _fontPct, trackRect, Color.FromArgb(238, 242, 250), TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
-            g.ResetClip();
         }
     }
     public class CategorySummaryBar : Control
@@ -926,6 +947,74 @@ namespace StorageInspector
             }
         }
     }
+    public class DirSegmentBar : Control
+    {
+        public Color AccentColor = Color.FromArgb(14, 185, 245);
+        public Color EdgeColor = Color.FromArgb(150, 245, 255);
+        public event Action<DirNode> SegmentClicked;
+        private DirNode _node;
+        private List<Tuple<Rectangle, DirNode, string>> _segs = new List<Tuple<Rectangle, DirNode, string>>();
+        private int _hoverIdx = -1;
+        private Font _font;
+
+        public DirSegmentBar()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            Height = 28; Cursor = Cursors.Hand;
+            _font = new Font("Yu Gothic UI", 8.0f, FontStyle.Bold);
+        }
+
+        public void SetNode(DirNode node) { _node = node; _hoverIdx = -1; Invalidate(); }
+        protected override void Dispose(bool disposing) { if (disposing && _font != null) _font.Dispose(); base.Dispose(disposing); }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            int idx = -1;
+            for (int i = 0; i < _segs.Count; i++) if (_segs[i].Item1.Contains(e.Location)) { idx = i; break; }
+            if (idx != _hoverIdx) { _hoverIdx = idx; Invalidate(); }
+            base.OnMouseMove(e);
+        }
+
+        protected override void OnMouseLeave(EventArgs e) { if (_hoverIdx != -1) { _hoverIdx = -1; Invalidate(); } base.OnMouseLeave(e); }
+        protected override void OnMouseDown(MouseEventArgs e) { if (e.Button == MouseButtons.Left && _hoverIdx >= 0 && _hoverIdx < _segs.Count && _segs[_hoverIdx].Item2 != null && SegmentClicked != null) SegmentClicked(_segs[_hoverIdx].Item2); base.OnMouseDown(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias; g.Clear(Color.FromArgb(24, 26, 31));
+            _segs.Clear();
+            var barRect = new Rectangle(14, 3, Math.Max(60, Width - 28), 20);
+            using (var bgP = AccentButton.CreateRoundRect(barRect, 5))
+            using (var bgB = new SolidBrush(Color.FromArgb(36, 39, 46))) g.FillPath(bgB, bgP);
+            if (_node == null || _node.TotalSize <= 0) return;
+
+            var palette = new[] { AccentColor, Color.FromArgb(245, 145, 45), Color.FromArgb(155, 115, 245), Color.FromArgb(35, 195, 130), Color.FromArgb(235, 85, 130), Color.FromArgb(95, 110, 135) };
+            var children = _node.Children.Values.Where(c => c.TotalSize > 0).OrderByDescending(c => c.TotalSize).Take(8).ToList();
+            using (var clipP = AccentButton.CreateRoundRect(barRect, 5))
+            {
+                g.SetClip(clipP);
+                int x = barRect.X;
+                for (int i = 0; i < children.Count; i++)
+                {
+                    var c = children[i];
+                    int w = Math.Max(4, (int)((double)c.TotalSize / _node.TotalSize * barRect.Width));
+                    if (x + w > barRect.Right) w = barRect.Right - x;
+                    if (w <= 0) break;
+                    var r = new Rectangle(x, barRect.Y, w, barRect.Height);
+                    string tip = string.Format("{0} ({1} / {2:F1}%)", c.Name, Program.FormatSize(c.TotalSize), (double)c.TotalSize / _node.TotalSize * 100.0);
+                    _segs.Add(Tuple.Create(r, c, tip));
+                    Color col = palette[i % palette.Length];
+                    if (_segs.Count - 1 == _hoverIdx) col = ControlPaint.Light(col, 0.2f);
+                    using (var br = new SolidBrush(col)) g.FillRectangle(br, r);
+                    if (w > 54) TextRenderer.DrawText(g, c.Name, _font, r, Color.FromArgb(16, 18, 22), TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+                    x += w + 1;
+                }
+                g.ResetClip();
+            }
+            if (_hoverIdx >= 0 && _hoverIdx < _segs.Count)
+                TextRenderer.DrawText(g, _segs[_hoverIdx].Item3, _font, barRect, Color.White, TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
+        }
+    }
+
     public class ModernRow
     {
         public bool ShowCheck;
@@ -952,9 +1041,11 @@ namespace StorageInspector
         public Color EdgeColor = Color.FromArgb(150, 245, 255);
         public event EventHandler CheckedChanged;
         public event EventHandler RowDoubleClicked;
+        public event EventHandler DeleteKeyPressed;
 
         private const int ScrollBarWidth = 12;
         private int _scrollY = 0;
+        private int _lastCheckAnchor = -1;
         private bool _draggingThumb = false;
         private int _dragStartY = 0, _dragStartScroll = 0;
         private Font _fontTitle, _fontSub, _fontSize, _fontBadge;
@@ -1030,19 +1121,58 @@ namespace StorageInspector
             int idx = (e.Y + _scrollY - 4) / RowHeight;
             if (idx >= 0 && idx < Rows.Count)
             {
+                int prevIdx = SelectedIndex;
                 SelectedIndex = idx;
-                if (e.Button == MouseButtons.Left && Rows[idx].ShowCheck && e.X >= 14 && e.X <= 42)
+                if (e.Button == MouseButtons.Left && Rows[idx].ShowCheck)
                 {
-                    Rows[idx].Checked = !Rows[idx].Checked;
-                    if (CheckedChanged != null) CheckedChanged(this, EventArgs.Empty);
+                    bool isShift = (ModifierKeys & Keys.Shift) == Keys.Shift;
+                    bool onCheckBox = (e.X >= 14 && e.X <= 42);
+                    if (isShift)
+                    {
+                        int anchor = (_lastCheckAnchor >= 0 && _lastCheckAnchor < Rows.Count) ? _lastCheckAnchor : (prevIdx >= 0 ? prevIdx : idx);
+                        bool targetState = !Rows[idx].Checked;
+                        int a = Math.Min(anchor, idx), b = Math.Max(anchor, idx);
+                        for (int k = a; k <= b; k++) Rows[k].Checked = targetState;
+                        if (CheckedChanged != null) CheckedChanged(this, EventArgs.Empty);
+                    }
+                    else if (onCheckBox) { Rows[idx].Checked = !Rows[idx].Checked; _lastCheckAnchor = idx; if (CheckedChanged != null) CheckedChanged(this, EventArgs.Empty); }
+                    else { _lastCheckAnchor = idx; }
                 }
                 Invalidate();
             }
             base.OnMouseDown(e);
         }
-
         protected override void OnMouseUp(MouseEventArgs e) { _draggingThumb = false; base.OnMouseUp(e); }
         protected override void OnDoubleClick(EventArgs e) { if (SelectedIndex >= 0 && SelectedIndex < Rows.Count && RowDoubleClicked != null) RowDoubleClicked(this, EventArgs.Empty); base.OnDoubleClick(e); }
+
+        protected override bool IsInputKey(Keys keyData) { return keyData == Keys.Up || keyData == Keys.Down || keyData == Keys.PageUp || keyData == Keys.PageDown || keyData == Keys.Home || keyData == Keys.End || base.IsInputKey(keyData); }
+
+        public void EnsureVisible(int idx)
+        {
+            if (idx < 0 || idx >= Rows.Count) return;
+            int top = idx * RowHeight, bottom = top + RowHeight + 8;
+            if (top < _scrollY) _scrollY = top;
+            else if (bottom > _scrollY + Height) _scrollY = bottom - Height;
+            ClampScroll();
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (Rows.Count > 0)
+            {
+                int pageStep = Math.Max(1, Height / RowHeight);
+                if (e.KeyCode == Keys.Down) { SelectedIndex = Math.Min(Rows.Count - 1, Math.Max(0, SelectedIndex + 1)); EnsureVisible(SelectedIndex); Invalidate(); e.Handled = true; }
+                else if (e.KeyCode == Keys.Up) { SelectedIndex = Math.Max(0, SelectedIndex - 1); EnsureVisible(SelectedIndex); Invalidate(); e.Handled = true; }
+                else if (e.KeyCode == Keys.PageDown) { SelectedIndex = Math.Min(Rows.Count - 1, Math.Max(0, SelectedIndex + pageStep)); EnsureVisible(SelectedIndex); Invalidate(); e.Handled = true; }
+                else if (e.KeyCode == Keys.PageUp) { SelectedIndex = Math.Max(0, SelectedIndex - pageStep); EnsureVisible(SelectedIndex); Invalidate(); e.Handled = true; }
+                else if (e.KeyCode == Keys.Home) { SelectedIndex = 0; EnsureVisible(0); Invalidate(); e.Handled = true; }
+                else if (e.KeyCode == Keys.End) { SelectedIndex = Rows.Count - 1; EnsureVisible(SelectedIndex); Invalidate(); e.Handled = true; }
+                else if (e.KeyCode == Keys.Space && SelectedIndex >= 0 && SelectedIndex < Rows.Count && Rows[SelectedIndex].ShowCheck) { Rows[SelectedIndex].Checked = !Rows[SelectedIndex].Checked; _lastCheckAnchor = SelectedIndex; if (CheckedChanged != null) CheckedChanged(this, EventArgs.Empty); Invalidate(); e.Handled = true; }
+                else if (e.KeyCode == Keys.Enter && SelectedIndex >= 0 && SelectedIndex < Rows.Count && RowDoubleClicked != null) { RowDoubleClicked(this, EventArgs.Empty); e.Handled = true; }
+                else if (e.KeyCode == Keys.Delete && SelectedIndex >= 0 && SelectedIndex < Rows.Count && DeleteKeyPressed != null) { DeleteKeyPressed(this, EventArgs.Empty); e.Handled = true; }
+            }
+            base.OnKeyDown(e);
+        }
         protected override void OnPaint(PaintEventArgs e)
         {
             var g = e.Graphics;
@@ -1143,8 +1273,16 @@ namespace StorageInspector
         private AppConfig _cfg;
         private ThemePalette _pal;
         private DirNode _currentDirNode;
+        private ScanResult _lastScanResult;
         private int _scanGeneration = 0;
         private CancellationTokenSource _cts;
+        private System.Windows.Forms.Timer _scanUiTimer;
+        private volatile string _liveScanDir = "";
+        private long _liveScanBytes = 0;
+        private long _liveScanFiles = 0;
+        private long _liveEstBytes = 0;
+        private Stopwatch _liveSw = new Stopwatch();
+        private int _pulseStep = 0;
 
         private DarkComboBox _cmbTarget, _cmbExtFilter, _cmbSort, _cmbMinSize;
         private DarkTextBox _txtFilter;
@@ -1154,6 +1292,7 @@ namespace StorageInspector
         private CategorySummaryBar _catBar;
         private AccentTabBar _tabBar;
         private BreadcrumbBar _breadBar;
+        private DirSegmentBar _dirSegBar;
         private Label _lblSummary, _lblSelectedBytes;
         private ModernItemList _listClean, _listLarge, _listDirs, _listDup;
         private Panel _pnlTop, _pnlFilter, _pnlCleanBottom, _pnlDirTop, _pnlStatus;
@@ -1173,6 +1312,8 @@ namespace StorageInspector
             BackColor = Color.FromArgb(28, 30, 35); ForeColor = Color.FromArgb(235, 238, 245);
             Font = new Font("Yu Gothic UI", 9.5f);
             BuildUI(); ApplyDpiScale(); PopulateDrives(); ApplyThemeColors();
+            _scanUiTimer = new System.Windows.Forms.Timer { Interval = 150 };
+            _scanUiTimer.Tick += (s, e) => UpdateLiveScanUi();
         }
 
         protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); try { Native.ApplyDarkWindow(Handle, _pal.Edge); } catch { } }
@@ -1226,10 +1367,11 @@ namespace StorageInspector
             _pnlCleanBottom.Controls.AddRange(new Control[] { _btnSelAll, _btnSelNone, _btnSelSafe, _lblSelectedBytes, _btnClean });
 
             _listLarge = new ModernItemList { Dock = DockStyle.Fill, Visible = false };
-            _pnlDirTop = new Panel { Dock = DockStyle.Top, Height = 40, BackColor = Color.FromArgb(24, 26, 31), Visible = false };
+            _pnlDirTop = new Panel { Dock = DockStyle.Top, Height = 68, BackColor = Color.FromArgb(24, 26, 31), Visible = false };
             _btnUpDir = new AccentButton { Text = "↑ 上の階層へ", Left = 14, Top = 6, Width = 112, Height = 28 };
             _breadBar = new BreadcrumbBar { Left = 134, Top = 5, Width = ClientSize.Width - 150, Height = 30, Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right };
-            _pnlDirTop.Controls.AddRange(new Control[] { _btnUpDir, _breadBar });
+            _dirSegBar = new DirSegmentBar { Left = 0, Top = 38, Width = ClientSize.Width, Height = 28, Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right };
+            _pnlDirTop.Controls.AddRange(new Control[] { _btnUpDir, _breadBar, _dirSegBar });
             _listDirs = new ModernItemList { Dock = DockStyle.Fill, Visible = false };
             _listDirs.RowDoubleClicked += (s, e) => DrillDownSelectedDir();
             _listDup = new ModernItemList { Dock = DockStyle.Fill, Visible = false };
@@ -1277,7 +1419,9 @@ namespace StorageInspector
             _btnSelSafe.Click += (s, e) => SetVisibleCleanCheckState(true, true);
             _btnExportCsv.Click += (s, e) => ExportCurrentTabCsv();
             _breadBar.NodeClicked += node => RenderDirNode(node);
-            _btnBrowse.Click += (s, e) => { string p = ModernFolderPicker.ShowDialog(Handle, "解析対象のフォルダを選択"); if (!string.IsNullOrEmpty(p)) { if (!_cmbTarget.Items.Contains(p)) _cmbTarget.Items.Insert(0, p); _cmbTarget.SelectedItem = p; } };
+            _dirSegBar.SegmentClicked += node => RenderDirNode(node);
+            foreach (var lst in new[] { _listClean, _listLarge, _listDirs, _listDup }) lst.DeleteKeyPressed += (s, e) => RecycleSingleSelected();
+            _btnBrowse.Click += (s, e) => { string p = ModernFolderPicker.ShowDialog(Handle, "解析対象のフォルダを選択"); if (!string.IsNullOrEmpty(p)) { if (!_cmbTarget.Items.Contains(p)) _cmbTarget.Items.Insert(0, p); _cmbTarget.SelectedItem = p; _cfg.RecentPaths.RemoveAll(x => x.Equals(p, StringComparison.OrdinalIgnoreCase)); _cfg.RecentPaths.Insert(0, p); Program.SaveConfig(_cfg); } };
             _btnScan.Click += (s, e) => StartScan();
             _btnCancel.Click += (s, e) => { if (_cts != null) _cts.Cancel(); };
             _btnClean.Click += (s, e) => CleanCheckedItems();
@@ -1302,7 +1446,7 @@ namespace StorageInspector
         {
             foreach (var d in DriveInfo.GetDrives()) if (d.IsReady && (d.DriveType == DriveType.Fixed || d.DriveType == DriveType.Removable)) _cmbTarget.Items.Add(d.Name);
             string userDir = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-            if (Directory.Exists(userDir)) _cmbTarget.Items.Add(userDir);
+            if (Directory.Exists(userDir)) _cmbTarget.Items.Add(userDir); foreach (string hp in _cfg.RecentPaths) if (Directory.Exists(hp) && !_cmbTarget.Items.Contains(hp)) _cmbTarget.Items.Add(hp);
             if (!string.IsNullOrEmpty(_cfg.LastRoot) && _cmbTarget.Items.Contains(_cfg.LastRoot)) _cmbTarget.SelectedItem = _cfg.LastRoot;
             else if (_cmbTarget.Items.Count > 0) _cmbTarget.SelectedIndex = 0;
         }
@@ -1316,6 +1460,7 @@ namespace StorageInspector
             _progBar.AccentColor = _pal.Base; _progBar.EdgeColor = _pal.Edge; _progBar.Invalidate();
             _catBar.AccentColor = _pal.Base; _catBar.EdgeColor = _pal.Edge; _catBar.Invalidate();
             _breadBar.AccentColor = _pal.Base; _breadBar.EdgeColor = _pal.Edge; _breadBar.Invalidate();
+            _dirSegBar.AccentColor = _pal.Base; _dirSegBar.EdgeColor = _pal.Edge; _dirSegBar.Invalidate();
             _tabBar.AccentColor = _pal.Base; _tabBar.EdgeColor = _pal.Edge; _tabBar.Invalidate();
             var oldIcon = Icon; Icon = AppIconBuilder.CreateModernIcon(_pal); if (oldIcon != null) oldIcon.Dispose();
             try { Native.ApplyDarkWindow(Handle, _pal.Edge); } catch { }
@@ -1326,6 +1471,27 @@ namespace StorageInspector
             _listClean.Visible = (idx == 0); _listLarge.Visible = (idx == 1); _listDirs.Visible = (idx == 2); _pnlDirTop.Visible = (idx == 2); _listDup.Visible = (idx == 3);
             _pnlCleanBottom.Visible = (idx == 0 || idx == 3); _btnSelSafe.Text = (idx == 3) ? "複製のみ選択" : "推奨のみ選択"; UpdateSelectedCleanBytes();
         }
+        private void UpdateLiveScanUi()
+        {
+            long bytes = Interlocked.Read(ref _liveScanBytes);
+            long files = Interlocked.Read(ref _liveScanFiles);
+            long est = Interlocked.Read(ref _liveEstBytes);
+            string curDir = _liveScanDir ?? "";
+            double sec = Math.Max(0.1, _liveSw.Elapsed.TotalSeconds);
+            long fps = (long)(files / sec);
+            string[] spin = { "●", "◉", "○", "◉" };
+            string dot = spin[(_pulseStep++) & 3];
+
+            double pct = est > 0
+                ? Math.Min(99.5, (double)bytes / est * 100.0)
+                : Math.Min(95.0, (1.0 - 1.0 / (1.0 + files / 25000.0)) * 95.0);
+
+            _progBar.SetProgress(pct);
+            string pctText = est > 0 ? string.Format("{0:F1}%", pct) : "解析中";
+            string shortDir = curDir.Length > 58 ? (curDir.Substring(0, 18) + "..." + curDir.Substring(curDir.Length - 36)) : curDir;
+            _lblSummary.Text = string.Format("{0} [{1}] {2:F1}秒 | {3} ({4:N0} 件 / {5:N0} 件/秒) | {6}",
+                dot, pctText, sec, Program.FormatSize(bytes), files, fps, shortDir);
+        }
         private void StartScan()
         {
             string target = _cmbTarget.SelectedItem;
@@ -1333,28 +1499,36 @@ namespace StorageInspector
             _cfg.LastRoot = target; Program.SaveConfig(_cfg);
             if (_cts != null) { _cts.Cancel(); _cts.Dispose(); }
             _cts = new CancellationTokenSource(); var ct = _cts.Token; int gen = Interlocked.Increment(ref _scanGeneration);
-            _btnScan.Enabled = false; _btnCancel.Enabled = true; _btnClean.Enabled = false; _progBar.SetRunning(true); _lblSummary.Text = "スキャン実行中: " + target;
 
-            long estBytes = EstimateTargetUsedBytes(target);
+            Interlocked.Exchange(ref _liveScanBytes, 0);
+            Interlocked.Exchange(ref _liveScanFiles, 0);
+            Interlocked.Exchange(ref _liveEstBytes, EstimateTargetUsedBytes(target));
+            _liveScanDir = target; _liveSw.Restart();
+
+            _btnScan.Enabled = false; _btnCancel.Enabled = true; _btnClean.Enabled = false;
+            _progBar.SetRunning(true); _scanUiTimer.Start();
+            _lblSummary.Text = "● スキャン開始: " + target;
+
             long minExtractBytes = 10L * 1024 * 1024;
             Task.Run(() =>
             {
                 var res = StorageScanner.Scan(target, minExtractBytes, ct, (curDir, bytes, files) =>
                 {
                     if (Volatile.Read(ref _scanGeneration) != gen) return;
-                    double pct = estBytes > 0 ? Math.Min(99.5, (double)bytes / estBytes * 100.0) : 0.0;
-                    string pLabel = estBytes > 0 ? string.Format("({0} / 約 {1})", Program.FormatSize(bytes), Program.FormatSize(estBytes)) : string.Format("({0} 走査済み)", Program.FormatSize(bytes));
-                    try { BeginInvoke((Action)(() => { _progBar.SetProgress(pct, pLabel); _lblSummary.Text = string.Format("走査中... 検出容量: {0} ({1:N0} ファイル) | {2}", Program.FormatSize(bytes), files, curDir); })); } catch { }
+                    _liveScanDir = curDir;
+                    Interlocked.Exchange(ref _liveScanBytes, bytes);
+                    Interlocked.Exchange(ref _liveScanFiles, files);
                 });
                 if (Volatile.Read(ref _scanGeneration) != gen) return;
                 try { BeginInvoke((Action)(() => OnScanCompleted(res, ct.IsCancellationRequested))); } catch { }
             });
         }
-
         private void OnScanCompleted(ScanResult res, bool canceled)
         {
+            _scanUiTimer.Stop();
+            _lastScanResult = res;
             _btnScan.Enabled = true; _btnCancel.Enabled = false;
-            _progBar.SetProgress(canceled ? 0.0 : 100.0, canceled ? "中断" : "完了"); _progBar.SetRunning(false);
+            _progBar.SetProgress(canceled ? 0.0 : 100.0); _progBar.SetRunning(false);
 
             long maxClean = res.CleanItems.Count > 0 ? res.CleanItems[0].SizeBytes : 1;
             _allCleanRows = res.CleanItems.Select(item => new ModernRow { ShowCheck = true, Checked = item.Checked, IsDir = item.IsDirectory, Badge = item.Category, Title = item.Name, SubPath = item.FullPath, SizeBytes = item.SizeBytes, MetaRight = item.FileCount.ToString("N0") + " ファイル", Ratio = maxClean > 0 ? (double)item.SizeBytes / maxClean : 0.0, Tag = item }).ToList();
@@ -1379,7 +1553,7 @@ namespace StorageInspector
 
         private void RenderDirNode(DirNode node)
         {
-            _currentDirNode = node; _breadBar.SetNode(node);
+            _currentDirNode = node; _breadBar.SetNode(node); _dirSegBar.SetNode(node);
             var dirRows = new List<ModernRow>();
             var children = node.Children.Values.ToList();
             children.Sort((a, b) => { int c = b.TotalSize.CompareTo(a.TotalSize); return c != 0 ? c : Native.StrCmpLogicalW(a.Name, b.Name); });
@@ -1426,16 +1600,92 @@ namespace StorageInspector
         }
         private string GetFocusedItemPath() { ModernItemList active = _tabBar.SelectedIndex == 0 ? _listClean : (_tabBar.SelectedIndex == 1 ? _listLarge : (_tabBar.SelectedIndex == 2 ? _listDirs : _listDup)); if (active.SelectedIndex < 0 || active.SelectedIndex >= active.Rows.Count) return null; object tag = active.Rows[active.SelectedIndex].Tag; if (tag is CleanTargetItem) return ((CleanTargetItem)tag).FullPath; if (tag is DuplicateItem) return ((DuplicateItem)tag).FullPath; if (tag is DirNode) return ((DirNode)tag).FullPath; return tag as string; }
         private void OpenSelectedInExplorer() { string p = GetFocusedItemPath(); if (!string.IsNullOrEmpty(p)) { try { if (File.Exists(p) || Directory.Exists(p)) Process.Start("explorer.exe", "/select,\"" + p + "\""); } catch { } } }
-        private void RecycleSingleSelected() { string p = GetFocusedItemPath(); if (!string.IsNullOrEmpty(p) && MessageBox.Show("以下の項目をごみ箱へ移動しますか？\n\n" + p, "確認", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes && MovePathToRecycleBin(p)) { _lblSummary.Text = "ごみ箱へ移動しました: " + p; StartScan(); } }
+                private void RecycleSingleSelected()
+        {
+            string p = GetFocusedItemPath();
+            if (string.IsNullOrEmpty(p)) return;
+            if (MessageBox.Show("以下の項目をごみ箱へ移動しますか？\n\n" + p, "確認", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            if (MovePathToRecycleBin(p))
+            {
+                RemovePathFromMemoryTree(p);
+                ApplyFilter();
+                if (_currentDirNode != null) RenderDirNode(_currentDirNode);
+                _lblSummary.Text = "ごみ箱へ移動し、リストを即座に更新しました: " + p;
+                Program.TrimMemory();
+            }
+        }
+
+        private void RemovePathFromMemoryTree(string path)
+        {
+            _allCleanRows.RemoveAll(r => (r.SubPath ?? "").Equals(path, StringComparison.OrdinalIgnoreCase) || (r.SubPath ?? "").StartsWith(path.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase));
+            _allLargeRows.RemoveAll(r => (r.SubPath ?? "").Equals(path, StringComparison.OrdinalIgnoreCase) || (r.SubPath ?? "").StartsWith(path.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase));
+            _allDupRows.RemoveAll(r => (r.SubPath ?? "").Equals(path, StringComparison.OrdinalIgnoreCase) || (r.SubPath ?? "").StartsWith(path.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase));
+            if (_lastScanResult == null || _lastScanResult.RootNode == null) return;
+            RemoveNodeRecursive(_lastScanResult.RootNode, path);
+        }
+
+        private static long RemoveNodeRecursive(DirNode node, string targetPath)
+        {
+            string keyToRemove = null;
+            foreach (var kv in node.Children)
+            {
+                if (kv.Value.FullPath.Equals(targetPath, StringComparison.OrdinalIgnoreCase)) { keyToRemove = kv.Key; break; }
+                if (targetPath.StartsWith(kv.Value.FullPath.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase))
+                {
+                    long delta = RemoveNodeRecursive(kv.Value, targetPath);
+                    node.TotalSize = Math.Max(0, node.TotalSize - delta);
+                    return delta;
+                }
+            }
+            if (keyToRemove != null)
+            {
+                long removedSize = node.Children[keyToRemove].TotalSize;
+                node.Children.Remove(keyToRemove);
+                node.TotalSize = Math.Max(0, node.TotalSize - removedSize);
+                return removedSize;
+            }
+            return 0;
+        }
 
         private void CleanCheckedItems()
         {
-            bool isDup = (_tabBar.SelectedIndex == 3); var activeList = isDup ? _listDup : _listClean; var allList = isDup ? _allDupRows : _allCleanRows;
+            bool isDup = (_tabBar.SelectedIndex == 3); var activeList = isDup ? _listDup : _listClean;
             var targets = activeList.Rows.Where(r => r.Checked).ToList(); if (targets.Count == 0) return;
             if (MessageBox.Show(string.Format("チェックされた {0} 件の項目を「ごみ箱」へ移動します。\n（誤って必要なものを消した場合も、ごみ箱から復元できます）\n\n実行しますか？", targets.Count), "一括整理の確認", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
-            int ok = 0, fail = 0;
-            foreach (var r in targets) { string path = (r.Tag is CleanTargetItem) ? ((CleanTargetItem)r.Tag).FullPath : ((r.Tag is DuplicateItem) ? ((DuplicateItem)r.Tag).FullPath : null); if (!string.IsNullOrEmpty(path) && MovePathToRecycleBin(path)) { ok++; activeList.Rows.Remove(r); allList.Remove(r); } else { fail++; r.Checked = false; r.IsSkipped = true; r.Badge = "使用中スキップ"; } }
-            activeList.Invalidate(); UpdateSelectedCleanBytes(); _lblSummary.Text = string.Format("整理完了: {0} 件をごみ箱へ移動しました（使用中スキップ: {1} 件）。", ok, fail); Program.TrimMemory();
+
+            _btnClean.Enabled = false; _btnScan.Enabled = false; _progBar.SetRunning(true);
+            int total = targets.Count;
+            Task.Run(() =>
+            {
+                int ok = 0, fail = 0;
+                for (int i = 0; i < total; i++)
+                {
+                    var r = targets[i];
+                    string path = (r.Tag is CleanTargetItem) ? ((CleanTargetItem)r.Tag).FullPath : ((r.Tag is DuplicateItem) ? ((DuplicateItem)r.Tag).FullPath : null);
+                    double pct = (double)(i + 1) / total * 100.0;
+                    string msg = string.Format("削除中 ({0}/{1})... {2}", i + 1, total, r.Title);
+                    try { BeginInvoke((Action)(() => { _progBar.SetProgress(pct); _lblSummary.Text = msg; })); } catch { }
+
+                    if (!string.IsNullOrEmpty(path) && MovePathToRecycleBin(path))
+                    {
+                        ok++;
+                        try { BeginInvoke((Action)(() => RemovePathFromMemoryTree(path))); } catch { }
+                    }
+                    else { fail++; r.Checked = false; r.IsSkipped = true; r.Badge = "使用中スキップ"; }
+                }
+                try
+                {
+                    BeginInvoke((Action)(() =>
+                    {
+                        _progBar.SetProgress(100.0); _progBar.SetRunning(false);
+                        _btnScan.Enabled = true; ApplyFilter();
+                        if (_currentDirNode != null) RenderDirNode(_currentDirNode);
+                        _lblSummary.Text = string.Format("整理完了: {0} 件をごみ箱へ移動しました（使用中スキップ: {1} 件）。", ok, fail);
+                        Program.TrimMemory();
+                    }));
+                }
+                catch { }
+            });
         }
 
         private static bool MovePathToRecycleBin(string path) { try { if (Directory.Exists(path)) { FileSystem.DeleteDirectory(path, UIOption.OnlyErrorDialogs, RecycleOption.SendToRecycleBin); return true; } if (File.Exists(path)) { FileSystem.DeleteFile(path, UIOption.OnlyErrorDialogs, RecycleOption.SendToRecycleBin); return true; } } catch { } return false; }
