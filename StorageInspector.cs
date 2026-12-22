@@ -1610,7 +1610,15 @@ namespace StorageInspector
         {
             string p = GetFocusedItemPath(); if (string.IsNullOrEmpty(p)) return;
             if (MessageBox.Show("以下の項目をごみ箱へ移動しますか？\n\n" + p, "確認", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
-            if (MovePathToRecycleBin(p)) { RemovePathFromMemoryTree(p); ApplyFilter(); if (_currentDirNode != null) RenderDirNode(_currentDirNode); _lblSummary.Text = "ごみ箱へ移動し、リストを即座に更新しました: " + p; Program.TrimMemory(); }
+            List<string> failed, leftoverDirs;
+            if (MovePathsToRecycleBinFast(new[] { p }, null, out failed, out leftoverDirs) > 0)
+            {
+                RemovePathFromMemoryTree(p); ApplyFilter();
+                if (_currentDirNode != null) RenderDirNode(_currentDirNode);
+                _lblSummary.Text = "ごみ箱へ高速移動しました: " + p;
+                Program.TrimMemory();
+            }
+            NotifyLeftoverStagingIfAny(leftoverDirs);
         }
 
         private void RemovePathFromMemoryTree(string path)
@@ -1637,45 +1645,140 @@ namespace StorageInspector
         {
             bool isDup = (_tabBar.SelectedIndex == 3); var activeList = isDup ? _listDup : _listClean;
             var targets = activeList.Rows.Where(r => r.Checked).ToList(); if (targets.Count == 0) return;
-            if (MessageBox.Show(string.Format("チェックされた {0} 件の項目を「ごみ箱」へ移動します。\n（誤って必要なものを消した場合も、ごみ箱から復元できます）\n\n実行しますか？", targets.Count), "一括整理の確認", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            if (MessageBox.Show(string.Format("チェックされた {0} 件の項目を「ごみ箱」へ一括集約して移動します。\n（大容量フォルダも瞬時に移動し、ごみ箱から復元可能です）\n\n実行しますか？", targets.Count), "一括整理の確認", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+
             _btnClean.Enabled = false; _btnScan.Enabled = false; _progBar.SetRunning(true);
-            int total = targets.Count;
+            var pathMap = new Dictionary<string, ModernRow>(StringComparer.OrdinalIgnoreCase);
+            var paths = new List<string>();
+            foreach (var r in targets)
+            {
+                string p = (r.Tag is CleanTargetItem) ? ((CleanTargetItem)r.Tag).FullPath : ((r.Tag is DuplicateItem) ? ((DuplicateItem)r.Tag).FullPath : null);
+                if (!string.IsNullOrEmpty(p) && !pathMap.ContainsKey(p)) { pathMap[p] = r; paths.Add(p); }
+            }
             Task.Run(() =>
             {
-                int ok = 0, fail = 0;
-                for (int i = 0; i < total; i++)
+                List<string> failedPaths, leftoverDirs;
+                int ok = MovePathsToRecycleBinFast(paths, (pct, msg) =>
                 {
-                    var r = targets[i];
-                    string path = (r.Tag is CleanTargetItem) ? ((CleanTargetItem)r.Tag).FullPath : ((r.Tag is DuplicateItem) ? ((DuplicateItem)r.Tag).FullPath : null);
-                    double pct = (double)(i + 1) / total * 100.0;
-                    string msg = string.Format("削除中 ({0}/{1})... {2}", i + 1, total, r.Title);
-                    bool moved = !string.IsNullOrEmpty(path) && MovePathToRecycleBin(path);
-                    if (moved) ok++; else fail++;
-                    try
-                    {
-                        BeginInvoke((Action)(() =>
-                        {
-                            _progBar.SetProgress(pct); _lblSummary.Text = msg;
-                            if (moved) RemovePathFromMemoryTree(path);
-                            else { r.Checked = false; r.IsSkipped = true; r.Badge = "使用中スキップ"; activeList.Invalidate(); }
-                        }));
-                    }
-                    catch { }
-                }
+                    try { BeginInvoke((Action)(() => { _progBar.SetProgress(pct); _lblSummary.Text = msg; })); } catch { }
+                }, out failedPaths, out leftoverDirs);
+
+                var failSet = new HashSet<string>(failedPaths, StringComparer.OrdinalIgnoreCase);
                 try
                 {
                     BeginInvoke((Action)(() =>
                     {
+                        foreach (var kv in pathMap)
+                        {
+                            if (!failSet.Contains(kv.Key)) RemovePathFromMemoryTree(kv.Key);
+                            else { kv.Value.Checked = false; kv.Value.IsSkipped = true; kv.Value.Badge = "使用中スキップ"; }
+                        }
                         _progBar.SetProgress(100.0); _progBar.SetRunning(false); _btnScan.Enabled = true; ApplyFilter();
                         if (_currentDirNode != null) RenderDirNode(_currentDirNode);
-                        _lblSummary.Text = string.Format("整理完了: {0} 件をごみ箱へ移動しました（使用中スキップ: {1} 件）。", ok, fail);
+                        _lblSummary.Text = leftoverDirs.Count > 0
+                            ? string.Format("整理完了: {0} 件を集約しましたが、ごみ箱へ送信できない項目が残っています。", ok)
+                            : string.Format("高速整理完了: {0} 件をごみ箱へ移動しました（使用中スキップ: {1} 件）。", ok, failSet.Count);
                         Program.TrimMemory();
+                        NotifyLeftoverStagingIfAny(leftoverDirs);
                     }));
                 }
                 catch { }
             });
         }
-        private static bool MovePathToRecycleBin(string path) { try { if (Directory.Exists(path)) { FileSystem.DeleteDirectory(path, UIOption.OnlyErrorDialogs, RecycleOption.SendToRecycleBin); return true; } if (File.Exists(path)) { FileSystem.DeleteFile(path, UIOption.OnlyErrorDialogs, RecycleOption.SendToRecycleBin); return true; } } catch { } return false; }
+
+        private void NotifyLeftoverStagingIfAny(List<string> leftoverDirs)
+        {
+            if (leftoverDirs == null || leftoverDirs.Count == 0) return;
+            string joined = string.Join("\n", leftoverDirs);
+            MessageBox.Show("一部の集約フォルダをごみ箱へ送信できませんでした（ごみ箱の容量上限または非対応ドライブの可能性があります）。\n該当フォルダをエクスプローラーで開きますので、直接削除または確認を行ってください。\n\n" + joined,
+                "ごみ箱送信の未完了通知", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            foreach (string dir in leftoverDirs)
+            {
+                try { if (Directory.Exists(dir)) Process.Start("explorer.exe", "\"" + dir + "\""); } catch { }
+            }
+        }
+
+        private static string CreateStagingDirForDrive(string root, string samplePath, string stamp)
+        {
+            string userRoot = Path.GetPathRoot(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)) ?? "";
+            if (!string.IsNullOrEmpty(userRoot) && root.Equals(userRoot, StringComparison.OrdinalIgnoreCase))
+            {
+                string tempCand = Path.Combine(Path.GetTempPath(), stamp);
+                try { Directory.CreateDirectory(tempCand); return tempCand; } catch { }
+            }
+
+            string rootCand = Path.Combine(root, stamp);
+            try { Directory.CreateDirectory(rootCand); return rootCand; } catch { }
+
+            string parent = Path.GetDirectoryName(samplePath.TrimEnd('\\')) ?? root;
+            string parentCand = Path.Combine(parent, stamp);
+            Directory.CreateDirectory(parentCand);
+            return parentCand;
+        }
+        private static int MovePathsToRecycleBinFast(IEnumerable<string> paths, Action<double, string> onProgress, out List<string> failedPaths, out List<string> leftoverDirs)
+        {
+            failedPaths = new List<string>();
+            leftoverDirs = new List<string>();
+            var list = paths.ToList();
+            if (list.Count == 0) return 0;
+
+            string stamp = "StorageInspector_Delete_" + DateTime.Now.ToString("yyyyMMdd_HHmmss");
+            var stagingDirs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var manifests = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            int movedCount = 0;
+
+            for (int i = 0; i < list.Count; i++)
+            {
+                string src = list[i];
+                if (onProgress != null) onProgress((double)(i + 1) / (list.Count + 1) * 85.0, string.Format("ステージング集約中 ({0}/{1})... {2}", i + 1, list.Count, Path.GetFileName(src)));
+                try
+                {
+                    bool isDir = Directory.Exists(src);
+                    bool isFile = !isDir && File.Exists(src);
+                    if (!isDir && !isFile) { failedPaths.Add(src); continue; }
+
+                    string root = Path.GetPathRoot(src) ?? "";
+                    string stageRoot;
+                    if (!stagingDirs.TryGetValue(root, out stageRoot))
+                    {
+                        stageRoot = CreateStagingDirForDrive(root, src, stamp);
+                        stagingDirs[root] = stageRoot;
+                        manifests[stageRoot] = new List<string>();
+                    }
+
+                    string shortId = string.Format("{0:D3}", i + 1);
+                    string dest = Path.Combine(stageRoot, shortId);
+                    if (isDir) Directory.Move(src, dest);
+                    else File.Move(src, dest);
+                    manifests[stageRoot].Add(shortId + " <- " + src);
+                    movedCount++;
+                }
+                catch { failedPaths.Add(src); }
+            }
+
+            if (onProgress != null) onProgress(92.0, "集約フォルダをごみ箱へ一括送信中...");
+            foreach (string stageDir in stagingDirs.Values)
+            {
+                try
+                {
+                    if (!Directory.Exists(stageDir)) continue;
+                    List<string> lines;
+                    if (manifests.TryGetValue(stageDir, out lines) && lines.Count > 0)
+                    {
+                        try { File.WriteAllLines(Path.Combine(stageDir, "_restore_map.txt"), lines, new UTF8Encoding(true)); } catch { }
+                        FileSystem.DeleteDirectory(stageDir, UIOption.OnlyErrorDialogs, RecycleOption.SendToRecycleBin);
+                    }
+                    else
+                    {
+                        Directory.Delete(stageDir, false);
+                    }
+                }
+                catch
+                {
+                    if (Directory.Exists(stageDir)) leftoverDirs.Add(stageDir);
+                }
+            }
+            return movedCount;
+        }
     }
 }
-
