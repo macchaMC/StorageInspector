@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -1017,6 +1017,7 @@ namespace StorageInspector
 
     public class ModernRow
     {
+        public int GroupId;
         public bool ShowCheck;
         public bool Checked;
         public bool IsDir;
@@ -1578,11 +1579,14 @@ namespace StorageInspector
             };
             int sortMode = _cmbSort.SelectedIndex;
             Comparison<ModernRow> sorter = (a, b) => { if (sortMode == 1) return Native.StrCmpLogicalW(a.Title ?? "", b.Title ?? ""); if (sortMode == 2) { int dt = b.LastWrite.CompareTo(a.LastWrite); if (dt != 0) return dt; } int sz = b.SizeBytes.CompareTo(a.SizeBytes); return sz != 0 ? sz : Native.StrCmpLogicalW(a.Title ?? "", b.Title ?? ""); };
+            Comparison<ModernRow> dupSorter = (a, b) => { int g = a.GroupId.CompareTo(b.GroupId); if (g != 0) return g; var da = a.Tag as DuplicateItem; var db = b.Tag as DuplicateItem; if (da != null && db != null && da.IsOriginal != db.IsOriginal) return da.IsOriginal ? -1 : 1; return sorter(a, b); };
+
             long minLargeLimit = (long)_cfg.MinLargeFileMB * 1024 * 1024;
             var cList = _allCleanRows.Where(match).ToList(); cList.Sort(sorter);
             var lList = _allLargeRows.Where(r => r.SizeBytes >= minLargeLimit && match(r)).ToList(); lList.Sort(sorter);
             var dList = _allDirRows.Where(match).ToList(); dList.Sort(sorter);
-            _listClean.SetRows(cList); _listLarge.SetRows(lList); _listDirs.SetRows(dList); _listDup.SetRows(_allDupRows.Where(match).ToList());
+            var dupList = _allDupRows.Where(match).ToList(); dupList.Sort(dupSorter);
+            _listClean.SetRows(cList); _listLarge.SetRows(lList); _listDirs.SetRows(dList); _listDup.SetRows(dupList);
             UpdateSelectedCleanBytes();
         }
 
@@ -1598,21 +1602,15 @@ namespace StorageInspector
                 File.WriteAllLines(sfd.FileName, lines, new UTF8Encoding(true)); _lblSummary.Text = "CSVレポートを出力しました: " + sfd.FileName;
             }
         }
+
         private string GetFocusedItemPath() { ModernItemList active = _tabBar.SelectedIndex == 0 ? _listClean : (_tabBar.SelectedIndex == 1 ? _listLarge : (_tabBar.SelectedIndex == 2 ? _listDirs : _listDup)); if (active.SelectedIndex < 0 || active.SelectedIndex >= active.Rows.Count) return null; object tag = active.Rows[active.SelectedIndex].Tag; if (tag is CleanTargetItem) return ((CleanTargetItem)tag).FullPath; if (tag is DuplicateItem) return ((DuplicateItem)tag).FullPath; if (tag is DirNode) return ((DirNode)tag).FullPath; return tag as string; }
         private void OpenSelectedInExplorer() { string p = GetFocusedItemPath(); if (!string.IsNullOrEmpty(p)) { try { if (File.Exists(p) || Directory.Exists(p)) Process.Start("explorer.exe", "/select,\"" + p + "\""); } catch { } } }
-                private void RecycleSingleSelected()
+
+        private void RecycleSingleSelected()
         {
-            string p = GetFocusedItemPath();
-            if (string.IsNullOrEmpty(p)) return;
+            string p = GetFocusedItemPath(); if (string.IsNullOrEmpty(p)) return;
             if (MessageBox.Show("以下の項目をごみ箱へ移動しますか？\n\n" + p, "確認", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
-            if (MovePathToRecycleBin(p))
-            {
-                RemovePathFromMemoryTree(p);
-                ApplyFilter();
-                if (_currentDirNode != null) RenderDirNode(_currentDirNode);
-                _lblSummary.Text = "ごみ箱へ移動し、リストを即座に更新しました: " + p;
-                Program.TrimMemory();
-            }
+            if (MovePathToRecycleBin(p)) { RemovePathFromMemoryTree(p); ApplyFilter(); if (_currentDirNode != null) RenderDirNode(_currentDirNode); _lblSummary.Text = "ごみ箱へ移動し、リストを即座に更新しました: " + p; Program.TrimMemory(); }
         }
 
         private void RemovePathFromMemoryTree(string path)
@@ -1620,8 +1618,7 @@ namespace StorageInspector
             _allCleanRows.RemoveAll(r => (r.SubPath ?? "").Equals(path, StringComparison.OrdinalIgnoreCase) || (r.SubPath ?? "").StartsWith(path.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase));
             _allLargeRows.RemoveAll(r => (r.SubPath ?? "").Equals(path, StringComparison.OrdinalIgnoreCase) || (r.SubPath ?? "").StartsWith(path.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase));
             _allDupRows.RemoveAll(r => (r.SubPath ?? "").Equals(path, StringComparison.OrdinalIgnoreCase) || (r.SubPath ?? "").StartsWith(path.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase));
-            if (_lastScanResult == null || _lastScanResult.RootNode == null) return;
-            RemoveNodeRecursive(_lastScanResult.RootNode, path);
+            if (_lastScanResult != null && _lastScanResult.RootNode != null) RemoveNodeRecursive(_lastScanResult.RootNode, path);
         }
 
         private static long RemoveNodeRecursive(DirNode node, string targetPath)
@@ -1630,20 +1627,9 @@ namespace StorageInspector
             foreach (var kv in node.Children)
             {
                 if (kv.Value.FullPath.Equals(targetPath, StringComparison.OrdinalIgnoreCase)) { keyToRemove = kv.Key; break; }
-                if (targetPath.StartsWith(kv.Value.FullPath.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase))
-                {
-                    long delta = RemoveNodeRecursive(kv.Value, targetPath);
-                    node.TotalSize = Math.Max(0, node.TotalSize - delta);
-                    return delta;
-                }
+                if (targetPath.StartsWith(kv.Value.FullPath.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase)) { long delta = RemoveNodeRecursive(kv.Value, targetPath); node.TotalSize = Math.Max(0, node.TotalSize - delta); return delta; }
             }
-            if (keyToRemove != null)
-            {
-                long removedSize = node.Children[keyToRemove].TotalSize;
-                node.Children.Remove(keyToRemove);
-                node.TotalSize = Math.Max(0, node.TotalSize - removedSize);
-                return removedSize;
-            }
+            if (keyToRemove != null) { long removedSize = node.Children[keyToRemove].TotalSize; node.Children.Remove(keyToRemove); node.TotalSize = Math.Max(0, node.TotalSize - removedSize); return removedSize; }
             return 0;
         }
 
@@ -1652,7 +1638,6 @@ namespace StorageInspector
             bool isDup = (_tabBar.SelectedIndex == 3); var activeList = isDup ? _listDup : _listClean;
             var targets = activeList.Rows.Where(r => r.Checked).ToList(); if (targets.Count == 0) return;
             if (MessageBox.Show(string.Format("チェックされた {0} 件の項目を「ごみ箱」へ移動します。\n（誤って必要なものを消した場合も、ごみ箱から復元できます）\n\n実行しますか？", targets.Count), "一括整理の確認", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
-
             _btnClean.Enabled = false; _btnScan.Enabled = false; _progBar.SetRunning(true);
             int total = targets.Count;
             Task.Run(() =>
@@ -1664,21 +1649,24 @@ namespace StorageInspector
                     string path = (r.Tag is CleanTargetItem) ? ((CleanTargetItem)r.Tag).FullPath : ((r.Tag is DuplicateItem) ? ((DuplicateItem)r.Tag).FullPath : null);
                     double pct = (double)(i + 1) / total * 100.0;
                     string msg = string.Format("削除中 ({0}/{1})... {2}", i + 1, total, r.Title);
-                    try { BeginInvoke((Action)(() => { _progBar.SetProgress(pct); _lblSummary.Text = msg; })); } catch { }
-
-                    if (!string.IsNullOrEmpty(path) && MovePathToRecycleBin(path))
+                    bool moved = !string.IsNullOrEmpty(path) && MovePathToRecycleBin(path);
+                    if (moved) ok++; else fail++;
+                    try
                     {
-                        ok++;
-                        try { BeginInvoke((Action)(() => RemovePathFromMemoryTree(path))); } catch { }
+                        BeginInvoke((Action)(() =>
+                        {
+                            _progBar.SetProgress(pct); _lblSummary.Text = msg;
+                            if (moved) RemovePathFromMemoryTree(path);
+                            else { r.Checked = false; r.IsSkipped = true; r.Badge = "使用中スキップ"; activeList.Invalidate(); }
+                        }));
                     }
-                    else { fail++; r.Checked = false; r.IsSkipped = true; r.Badge = "使用中スキップ"; }
+                    catch { }
                 }
                 try
                 {
                     BeginInvoke((Action)(() =>
                     {
-                        _progBar.SetProgress(100.0); _progBar.SetRunning(false);
-                        _btnScan.Enabled = true; ApplyFilter();
+                        _progBar.SetProgress(100.0); _progBar.SetRunning(false); _btnScan.Enabled = true; ApplyFilter();
                         if (_currentDirNode != null) RenderDirNode(_currentDirNode);
                         _lblSummary.Text = string.Format("整理完了: {0} 件をごみ箱へ移動しました（使用中スキップ: {1} 件）。", ok, fail);
                         Program.TrimMemory();
@@ -1687,7 +1675,7 @@ namespace StorageInspector
                 catch { }
             });
         }
-
         private static bool MovePathToRecycleBin(string path) { try { if (Directory.Exists(path)) { FileSystem.DeleteDirectory(path, UIOption.OnlyErrorDialogs, RecycleOption.SendToRecycleBin); return true; } if (File.Exists(path)) { FileSystem.DeleteFile(path, UIOption.OnlyErrorDialogs, RecycleOption.SendToRecycleBin); return true; } } catch { } return false; }
     }
 }
+
